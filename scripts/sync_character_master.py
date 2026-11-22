@@ -13,6 +13,8 @@ import os
 from pathlib import Path
 from urllib.request import Request, urlopen
 
+from masterdata_character_csv import masterdata_rows
+
 DEFAULT_SOURCE_URL = "https://raw.githubusercontent.com/priconner51bk-prog/priconner_master_data/main/dist/characters.csv"
 
 
@@ -25,19 +27,11 @@ def fetch_csv(url: str, opener=urlopen) -> str:
 
 def build_master(csv_text: str) -> dict[str, dict[str, object]]:
     rows = list(csv.reader(io.StringIO(csv_text)))
-    if rows and rows[0][:4] == ["id", "name", "name_en", "aliases"]:
+    master_rows = masterdata_rows(rows)
+    if master_rows is not None:
         records: dict[str, dict[str, object]] = {}
-        for row in rows[1:]:
-            if len(row) < 2 or not row[0].strip() or not row[1].strip():
-                continue
-            aliases: list[str] = []
-            if len(row) >= 4 and row[3].strip():
-                try:
-                    aliases = [str(value).strip() for value in json.loads(row[3]) if str(value).strip()]
-                except json.JSONDecodeError:
-                    aliases = [row[3].strip()]
-            formal = row[1].strip()
-            records[row[0].strip()] = {
+        for unit_id, formal, aliases in master_rows:
+            records[unit_id] = {
                 "formal_name": formal,
                 "aliases": list(dict.fromkeys([formal, *aliases])),
                 "image_url": "",

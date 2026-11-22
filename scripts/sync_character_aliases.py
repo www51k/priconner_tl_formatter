@@ -10,6 +10,8 @@ import os
 from pathlib import Path
 from urllib.request import Request, urlopen
 
+from masterdata_character_csv import masterdata_rows
+
 DEFAULT_SOURCE_URL = "https://raw.githubusercontent.com/priconner51bk-prog/priconner_master_data/main/dist/characters.csv"
 
 
@@ -21,18 +23,10 @@ def fetch_csv(url: str, opener=urlopen) -> str:
 
 def build_aliases(csv_text: str) -> dict[str, dict[str, str]]:
     rows = list(csv.reader(io.StringIO(csv_text)))
-    if rows and rows[0][:4] == ["id", "name", "name_en", "aliases"]:
+    master_rows = masterdata_rows(rows)
+    if master_rows is not None:
         aliases: dict[str, str] = {}
-        for row in rows[1:]:
-            if len(row) < 2 or not row[1].strip():
-                continue
-            formal = row[1].strip()
-            values = []
-            if len(row) >= 4 and row[3].strip():
-                try:
-                    values = json.loads(row[3])
-                except json.JSONDecodeError:
-                    values = [row[3]]
+        for _, formal, values in master_rows:
             # Runtime convention is formal name -> display alias. The unified
             # sheet stores both in the aliases array, so choose the first
             # non-formal alias as the display form.
