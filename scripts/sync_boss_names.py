@@ -5,18 +5,6 @@ from __future__ import annotations
 import argparse
 import csv
 import io
-import json
-import os
-from pathlib import Path
-from urllib.request import Request, urlopen
-
-DEFAULT_SOURCE_URL = "https://raw.githubusercontent.com/priconner51bk-prog/priconner_master_data/main/dist/clan_battle_bosses.csv"
-
-
-def fetch_csv(url: str, opener=urlopen) -> str:
-    request = Request(url, headers={"User-Agent": "priconner-tl-formatter/1.0"})
-    with opener(request, timeout=30) as response:
-        return response.read().decode("utf-8-sig")
 
 
 def build_boss_names(csv_text: str) -> list[str]:
@@ -47,15 +35,16 @@ def build_boss_names(csv_text: str) -> list[str]:
 
 
 def main(argv: list[str] | None = None) -> int:
+    from masterdata_sync import run
+
     parser = argparse.ArgumentParser()
-    parser.add_argument("--source-url", default=os.getenv("BOSS_SOURCE_URL", DEFAULT_SOURCE_URL))
-    parser.add_argument("--json", default="data/boss_names.json")
+    parser.add_argument("--source-url")
+    parser.add_argument("--json")
     args = parser.parse_args(argv)
-    names = build_boss_names(fetch_csv(args.source_url))
-    output = Path(args.json)
-    output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_text(json.dumps({"boss_names": names}, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    print(f"ボス名同期完了: {len(names)}件")
+    result = run(args.source_url, "clan_battle_bosses.csv", {"bosses_json": args.json})
+    if result is None:
+        return 1
+    print(f"ボス名同期完了: {result['bosses']}件")
     return 0
 
 

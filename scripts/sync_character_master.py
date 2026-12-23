@@ -9,20 +9,8 @@ import argparse
 import csv
 import io
 import json
-import os
-from pathlib import Path
-from urllib.request import Request, urlopen
 
 from masterdata_character_csv import masterdata_rows
-
-DEFAULT_SOURCE_URL = "https://raw.githubusercontent.com/priconner51bk-prog/priconner_master_data/main/dist/characters.csv"
-
-
-def fetch_csv(url: str, opener=urlopen) -> str:
-    request = Request(url, headers={"User-Agent": "priconner-tl-formatter/1.0"})
-    with opener(request, timeout=30) as response:
-        payload = response.read()
-    return payload.decode("utf-8-sig")
 
 
 def build_master(csv_text: str) -> dict[str, dict[str, object]]:
@@ -68,27 +56,28 @@ def build_master(csv_text: str) -> dict[str, dict[str, object]]:
     return dict(sorted(records.items()))
 
 
-def write_outputs(master: dict[str, dict[str, object]], json_path: Path, python_path: Path) -> None:
-    json_path.parent.mkdir(parents=True, exist_ok=True)
-    python_path.parent.mkdir(parents=True, exist_ok=True)
-    json_path.write_text(json.dumps(master, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    python_path.write_text(
+def render_outputs(master: dict[str, dict[str, object]]) -> tuple[str, str]:
+    """Return the JSON and Python module texts for a master."""
+    return (
+        json.dumps(master, ensure_ascii=False, indent=2) + "\n",
         "\"\"\"Generated from the public character sheet; do not edit manually.\"\"\"\n"
         "CHARACTER_MASTER = " + repr(master) + "\n",
-        encoding="utf-8",
     )
 
 
 def main(argv: list[str] | None = None) -> int:
+    from masterdata_sync import run
+
     parser = argparse.ArgumentParser()
-    parser.add_argument("--source-url", default=os.getenv("CHARACTER_SOURCE_URL", DEFAULT_SOURCE_URL))
-    parser.add_argument("--json", default="data/character_master.json")
-    parser.add_argument("--python", dest="python_path", default="scripts/character_master.py")
+    parser.add_argument("--source-url")
+    parser.add_argument("--json")
+    parser.add_argument("--python", dest="python_path")
     args = parser.parse_args(argv)
-    text = fetch_csv(args.source_url)
-    master = build_master(text)
-    write_outputs(master, Path(args.json), Path(args.python_path))
-    print(f"同期完了: {len(master)}キャラ")
+    result = run(args.source_url, "characters.csv",
+                 {"master_json": args.json, "master_python": args.python_path})
+    if result is None:
+        return 1
+    print(f"同期完了: {result['characters']}キャラ")
     return 0
 
 
