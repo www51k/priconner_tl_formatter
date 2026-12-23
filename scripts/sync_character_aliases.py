@@ -5,20 +5,8 @@ from __future__ import annotations
 import argparse
 import csv
 import io
-import json
-import os
-from pathlib import Path
-from urllib.request import Request, urlopen
 
 from masterdata_character_csv import masterdata_rows
-
-DEFAULT_SOURCE_URL = "https://raw.githubusercontent.com/priconner51bk-prog/priconner_master_data/main/dist/characters.csv"
-
-
-def fetch_csv(url: str, opener=urlopen) -> str:
-    request = Request(url, headers={"User-Agent": "priconner-tl-formatter/1.0"})
-    with opener(request, timeout=30) as response:
-        return response.read().decode("utf-8-sig")
 
 
 def build_aliases(csv_text: str) -> dict[str, dict[str, str]]:
@@ -56,15 +44,16 @@ def build_aliases(csv_text: str) -> dict[str, dict[str, str]]:
 
 
 def main(argv: list[str] | None = None) -> int:
+    from masterdata_sync import run
+
     parser = argparse.ArgumentParser()
-    parser.add_argument("--source-url", default=os.getenv("CHARACTER_SOURCE_URL", DEFAULT_SOURCE_URL))
+    parser.add_argument("--source-url")
     parser.add_argument("--json", default="data/character_aliases.json")
     args = parser.parse_args(argv)
-    payload = build_aliases(fetch_csv(args.source_url))
-    output = Path(args.json)
-    output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    print(f"エイリアス同期完了: {len(payload['character_aliases'])}件")
+    result = run(args.source_url, "characters.csv", {"aliases_json": args.json})
+    if result is None:
+        return 1
+    print(f"エイリアス同期完了: {result['aliases']}件")
     return 0
 
 
