@@ -48,7 +48,7 @@ def main(argv: list[str] | None = None) -> int:
 
     parser = argparse.ArgumentParser()
     parser.add_argument("--source-url")
-    parser.add_argument("--json", default="data/character_aliases.json")
+    parser.add_argument("--json")
     args = parser.parse_args(argv)
     result = run(args.source_url, "characters.csv", {"aliases_json": args.json})
     if result is None:

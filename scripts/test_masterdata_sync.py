@@ -9,6 +9,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
+from urllib.error import HTTPError
 
 import sync_boss_names
 import sync_character_aliases
@@ -75,13 +76,13 @@ class SyncTests(unittest.TestCase):
         for name, text in files.items():
             (remote / name).write_bytes(text.encode("utf-8"))
 
-    def run_script(self, script):
+    def run_script(self, script, *arguments):
         name = "clan_battle_bosses.csv" if script is sync_boss_names else "characters.csv"
         url = (self.root / "remote").as_uri() + "/" + name
         errors = io.StringIO()
         with contextlib.redirect_stderr(errors), contextlib.redirect_stdout(io.StringIO()):
             try:
-                code = script.main(["--source-url", url])
+                code = script.main(["--source-url", url, *arguments])
             except Exception as exc:  # The old scripts raise instead of returning 1.
                 code, _ = 1, errors.write(repr(exc))
         return code, errors.getvalue()
@@ -213,6 +214,103 @@ class SyncTests(unittest.TestCase):
         self.assertNotEqual(code, 0)
         self.assertIn("取得元が違う", message)
         self.assertEqual(self.snapshot(), before)
+
+    def test_lost_character_message_explains_the_manual_fix(self):
+        self.import_good()
+        self.publish(release(chars=characters(13)))
+        code, message = self.run_script(sync_character_master)
+        self.assertNotEqual(code, 0)
+        for text in ("data/character_master.json", "priconner_tl/data/character_master.json", "commit", "手動"):
+            self.assertIn(text, message)
+        for row in characters()[13:]:
+            self.assertIn(str(row["id"]), message)
+
+    def test_custom_json_path_still_detects_lost_characters(self):
+        before = self.import_good()
+        self.publish(release(chars=characters(19)))
+        code, message = self.run_script(sync_character_master, "--json", "export.json")
+        self.assertNotEqual(code, 0)
+        self.assertIn("なくなっています", message)
+        self.assertEqual(self.snapshot(), before)
+        self.assertFalse(Path("export.json").exists())
+
+    def test_custom_paths_write_only_the_named_files(self):
+        before = self.import_good()
+        self.publish(release(chars=characters(21), commit="b" * 40))
+        for script, flag in ((sync_character_master, "--json"), (sync_character_master, "--python"),
+                             (sync_character_aliases, "--json"), (sync_boss_names, "--json")):
+            with self.subTest(script=script.__name__, flag=flag):
+                self.assertEqual(self.run_script(script, flag, "export.out")[0], 0)
+                self.assertTrue(Path("export.out").exists())
+                self.assertEqual(self.snapshot(), before)
+                Path("export.out").unlink()
+
+    def test_runtime_file_cannot_be_named_as_a_single_output(self):
+        before = self.import_good()
+        self.publish(release(chars=characters(21), commit="b" * 40))
+        code, message = self.run_script(sync_boss_names, "--json", "data/boss_names.json")
+        self.assertNotEqual(code, 0)
+        self.assertIn("版がそろわなく", message)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_failed_restore_reports_possibly_mixed_outputs_and_rerun_repairs(self):
+        self.import_good()
+        self.publish(release(chars=characters(21), commit="b" * 40))
+        replace = os.replace
+        calls = []
+
+        def failing(source, target):
+            calls.append(target)
+            if len(calls) >= 3:
+                raise OSError("disk full")
+            replace(source, target)
+
+        write_bytes = Path.write_bytes
+
+        def no_space(path, data):
+            if len(calls) >= 3:
+                raise OSError("disk full")
+            return write_bytes(path, data)
+
+        with mock.patch("os.replace", failing), mock.patch.object(Path, "write_bytes", no_space):
+            code, message = self.run_script(sync_character_master)
+        self.assertNotEqual(code, 0)
+        self.assertIn("混ざっている可能性", message)
+        self.assertIn("再実行", message)
+        self.assertNotIn("変更していません", message)
+        self.assertEqual(list(self.root.rglob("*.tmp")), [])
+        self.assertEqual(self.run_script(sync_character_master)[0], 0)
+        self.assertEqual(len(json.loads(Path("data/character_master.json").read_text(encoding="utf-8"))), 21)
+
+    def test_invalid_encoding_is_explained_in_japanese(self):
+        before = self.import_good()
+        (self.root / "remote" / "characters.csv").write_bytes("id,name,aliases\n1,名前,[]\n".encode("cp932"))
+        code, message = self.run_script(sync_character_master)
+        self.assertNotEqual(code, 0)
+        self.assertIn("characters.csv の文字コードが不正", message)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_http_404_is_explained_in_japanese(self):
+        before = self.import_good()
+
+        def not_found(opener, request, *args, **kwargs):
+            raise HTTPError(getattr(request, "full_url", request), 404, "Not Found", None, None)
+
+        with mock.patch("urllib.request.OpenerDirector.open", not_found):
+            code, message = self.run_script(sync_character_master)
+        self.assertNotEqual(code, 0)
+        self.assertIn("metadata.json を取得できません", message)
+        self.assertIn("ファイルが見つかりません", message)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_one_trailing_blank_line_is_accepted_but_not_two(self):
+        files = release()
+        files["characters.csv"] += "\r\n"
+        self.publish(files)
+        self.assertEqual(self.run_script(sync_character_master)[0], 0)
+        files["characters.csv"] += "\r\n"
+        self.publish(files)
+        self.assertNotEqual(self.run_script(sync_character_master)[0], 0)
 
 
 if __name__ == "__main__":

@@ -70,8 +70,8 @@ def main(argv: list[str] | None = None) -> int:
 
     parser = argparse.ArgumentParser()
     parser.add_argument("--source-url")
-    parser.add_argument("--json", default="data/character_master.json")
-    parser.add_argument("--python", dest="python_path", default="scripts/character_master.py")
+    parser.add_argument("--json")
+    parser.add_argument("--python", dest="python_path")
     args = parser.parse_args(argv)
     result = run(args.source_url, "characters.csv",
                  {"master_json": args.json, "master_python": args.python_path})

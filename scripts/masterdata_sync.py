@@ -6,6 +6,7 @@ sync scripts always update every output together.
 """
 from __future__ import annotations
 
+import contextlib
 import csv
 import hashlib
 import io
@@ -13,7 +14,9 @@ import json
 import os
 import re
 import sys
+from http.client import HTTPException
 from pathlib import Path
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 from sync_boss_names import build_boss_names
@@ -42,6 +45,10 @@ class SyncRejected(ValueError):
     """The published data must not be imported."""
 
 
+class MixedOutputs(RuntimeError):
+    """A replacement failed and the previous files could not all be restored."""
+
+
 def resolve_base_url(source_url: str | None, csv_name: str) -> str:
     """Return the one directory that every sync script must read from."""
     given = [
@@ -64,8 +71,17 @@ def resolve_base_url(source_url: str | None, csv_name: str) -> str:
 
 def fetch_text(url: str, opener=urlopen) -> str:
     request = Request(url, headers={"User-Agent": "priconner-tl-formatter/1.0"})
-    with opener(request, timeout=30) as response:
-        return response.read().decode("utf-8-sig")
+    name = url.rpartition("/")[2]
+    try:
+        with opener(request, timeout=30) as response:
+            return response.read().decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise SyncRejected(f"{name} の文字コードが不正です（UTF-8ではありません）") from exc
+    except HTTPError as exc:
+        missing = "（ファイルが見つかりません）" if exc.code == 404 else ""
+        raise SyncRejected(f"{name} を取得できません: HTTP {exc.code}{missing} {url}") from exc
+    except (OSError, HTTPException) as exc:
+        raise SyncRejected(f"{name} を取得できません（通信の失敗か、ファイルがありません）: {url}") from exc
 
 
 def _load_object(text: str, name: str) -> dict:
@@ -107,6 +123,8 @@ def _check_csv(text: str, expected: list[tuple[str, str, list[str]]], name: str)
         rows = list(csv.reader(io.StringIO(text, newline=""), strict=True))
     except csv.Error as exc:
         raise SyncRejected(f"{name} がCSVとして読めません（途中で切れた可能性があります）") from exc
+    if rows and rows[-1] == []:
+        rows.pop()  # One blank line at the end loses no data.
     header = [field.strip() for field in rows[0]] if rows else []
     if any(header.count(field) != 1 for field in ("id", "name", "aliases")):
         raise SyncRejected(f"{name} に必須の列 id, name, aliases がそろっていません")
@@ -164,13 +182,17 @@ def check_no_character_lost(master: dict, previous_path: Path) -> None:
     if lost:
         raise SyncRejected(
             f"前回取り込んだキャラが{len(lost)}件なくなっています"
-            f"（前回 {len(previous)}件 → 今回 {len(master)}件、例: {', '.join(lost[:5])}）")
+            f"（前回 {len(previous)}件 → 今回 {len(master)}件）。ID: {', '.join(lost)}\n"
+            "正しい削除だと確認できた場合の直し方: "
+            "data/character_master.json と priconner_tl/data/character_master.json の両方から"
+            "上のIDを消して commit し、同期（Sync character master）を手動で実行してください。")
 
 
 def _write_all(outputs: dict[Path, str]) -> None:
     """Replace every output, or restore all of them if any replacement fails."""
     originals = {path: path.read_bytes() if path.exists() else None for path in outputs}
     staged = {path: path.with_name(f".{path.name}.sync.tmp") for path in outputs}
+    restoring = {path: path.with_name(f".{path.name}.restore.tmp") for path in outputs}
     replaced: list[Path] = []
     try:
         for path, text in outputs.items():
@@ -179,26 +201,46 @@ def _write_all(outputs: dict[Path, str]) -> None:
         for path, temporary in staged.items():
             os.replace(temporary, path)
             replaced.append(path)
-    except BaseException:
+    except BaseException as cause:
+        unrestored = []
         for path in replaced:
-            if originals[path] is None:
-                path.unlink(missing_ok=True)
-            else:
-                path.write_bytes(originals[path])
+            try:
+                if originals[path] is None:
+                    path.unlink(missing_ok=True)
+                else:
+                    # Never truncate in place: a failed restore must leave a whole file.
+                    restoring[path].write_bytes(originals[path])
+                    os.replace(restoring[path], path)
+            except OSError:
+                unrestored.append(str(path))
+        if unrestored:
+            raise MixedOutputs(f"{cause}（戻せなかったファイル: {', '.join(unrestored)}）") from cause
         raise
     finally:
-        for temporary in staged.values():
-            temporary.unlink(missing_ok=True)
+        for temporary in (*staged.values(), *restoring.values()):
+            with contextlib.suppress(OSError):
+                temporary.unlink(missing_ok=True)
 
 
 def sync_all(base_url: str, paths: dict[str, str] | None = None) -> dict[str, object]:
-    """Fetch one version, verify it, then write every runtime file."""
-    paths = {**DEFAULT_PATHS, **(paths or {})}
+    """Fetch one version, verify it, then write the runtime files.
+
+    Without ``paths`` every runtime file is updated together. With ``paths``
+    only those files are written, as a side export that leaves the runtime
+    set untouched.
+    """
+    runtime = {Path(path).resolve() for path in DEFAULT_PATHS.values()}
+    if any(Path(path).resolve() in runtime for path in (paths or {}).values()):
+        raise SyncRejected(
+            "通常の生成物を出力先に指定すると版がそろわなくなります。引数の --json / --python なしで実行してください")
+    previous = Path(DEFAULT_PATHS["master_json"])
+    if paths and not previous.exists():
+        raise SyncRejected(f"比較する前回の生成物 {previous} がありません。リポジトリの直下で実行してください")
     files = {name: fetch_text(f"{base_url}/{name}")
              for name in ("metadata.json", "master_data.json", *CSV_FILES.values())}
     version = verify_release(files)
     master = build_master(files[CSV_FILES["characters"]])
-    check_no_character_lost(master, Path(paths["master_json"]))
+    check_no_character_lost(master, previous)
     aliases = build_aliases(files[CSV_FILES["characters"]])
     bosses = build_boss_names(files[CSV_FILES["clan_battle_bosses"]])
 
@@ -206,21 +248,27 @@ def sync_all(base_url: str, paths: dict[str, str] | None = None) -> dict[str, ob
         return json.dumps(value, ensure_ascii=False, indent=2) + "\n"
 
     master_json, master_python = render_outputs(master)
-    _write_all({
-        Path(paths["master_json"]): master_json,
-        Path(paths["master_python"]): master_python,
-        Path(paths["aliases_json"]): dump(aliases),
-        Path(paths["bosses_json"]): dump({"boss_names": bosses}),
-        Path(paths["source_record"]): dump(version),
-    })
+    texts = {
+        "master_json": master_json,
+        "master_python": master_python,
+        "aliases_json": dump(aliases),
+        "bosses_json": dump({"boss_names": bosses}),
+        "source_record": dump(version),
+    }
+    _write_all({Path(path): texts[key] for key, path in (paths or DEFAULT_PATHS).items()})
     return {"version": version, "characters": len(master),
             "aliases": len(aliases["character_aliases"]), "bosses": len(bosses)}
 
 
-def run(source_url: str | None, csv_name: str, paths: dict[str, str]) -> dict[str, object] | None:
-    """CLI wrapper: return None after explaining why nothing was changed."""
+def run(source_url: str | None, csv_name: str, paths: dict[str, str | None]) -> dict[str, object] | None:
+    """CLI wrapper: return None after explaining why the import failed."""
+    given = {key: path for key, path in paths.items() if path is not None}
     try:
-        result = sync_all(resolve_base_url(source_url, csv_name), paths)
+        result = sync_all(resolve_base_url(source_url, csv_name), given or None)
+    except MixedOutputs as exc:
+        print("同期に失敗し、元に戻すこともできませんでした。生成物に新旧の版が混ざっている可能性があります。"
+              f"原因を直して同期を再実行すれば直ります。理由: {exc}", file=sys.stderr)
+        return None
     except Exception as exc:  # Any failure must leave the files and exit non-zero.
         print(f"同期を中止しました。生成物は変更していません。理由: {exc}", file=sys.stderr)
         return None
